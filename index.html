@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-Hant-HK">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#191919" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="description" content="查字、聽發音、拆音節、用間隔重複溫書。">
+<title>查字卡 · Dict Cards</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
+<link rel="icon" href="./icons/icon-192.png" sizes="192x192" type="image/png">
+<link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-title" content="查字卡">
+<link rel="stylesheet" href="./styles.css">
+<script defer src="./phonics.js"></script>
+<script defer src="./spell.js"></script>
+<script defer src="./app.js"></script>
+<script defer src="./update.js"></script>
+</head>
+<body>
+<div id="update-bar" class="update-bar" role="status" hidden><span>有新版本，學習進度唔會受影響。</span><button id="apply-update" type="button">立即更新</button></div>
+<a class="skip" href="#main">跳去內容</a>
+<header class="top">
+  <div class="brand">
+    <strong>查字卡</strong>
+    <span>Dict Cards · v1.0.0</span>
+  </div>
+  <button type="button" id="backup-btn" class="ghost" aria-label="匯出／匯入備份">備份</button>
+</header>
+
+<main id="main">
+  <section id="home" class="view" aria-label="查字">
+    <form id="search-form" class="search-box" role="search">
+      <label class="sr" for="query">英文生字</label>
+      <input id="query" type="search" lang="en" enterkeyhint="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="輸入英文生字，例如 receipt" maxlength="100">
+      <button type="submit" class="primary" id="search-btn">查</button>
+    </form>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+    <div id="suggestions" class="suggestions" hidden></div>
+    <div id="result" class="result" hidden></div>
+    <aside class="hint-card">
+      <h2>呢個 app 做咩</h2>
+      <ul>
+        <li>🔊 正常速度同 🐢 慢速朗讀</li>
+        <li>🔤 拆音節、字母組，似 Google pronunciation</li>
+        <li>📇 加入生字卡，用間隔重複溫書</li>
+      </ul>
+      <p class="fine">本地 500 個生活字可離線查。其他英文字有網時可查 Free Dictionary；中文翻譯係機器翻譯，可能唔準。</p>
+    </aside>
+  </section>
+
+  <section id="cards" class="view" hidden aria-label="生字卡">
+    <div class="panel-head">
+      <h1>生字卡</h1>
+      <p id="cards-summary" class="fine"></p>
+    </div>
+    <div id="cards-list" class="cards-list"></div>
+    <p id="cards-empty" class="empty" hidden>未有生字卡。去「查字」搵一個字，撳「加入生字卡」。</p>
+  </section>
+
+  <section id="review" class="view" hidden aria-label="溫書">
+    <div class="panel-head">
+      <h1>溫書</h1>
+      <p id="review-summary" class="fine"></p>
+    </div>
+    <div id="review-idle" class="idle-box">
+      <p id="due-count" class="due-big">0</p>
+      <p class="fine">今日到期要重溫</p>
+      <button type="button" id="start-review" class="primary" disabled>開始溫書</button>
+    </div>
+    <div id="review-session" hidden>
+      <p id="review-progress" class="fine"></p>
+      <article id="flashcard" class="flashcard">
+        <div id="card-front">
+          <p class="eyebrow" id="card-meta"></p>
+          <h2 id="card-prompt" lang="en"></h2>
+          <p id="card-ipa" class="ipa"></p>
+          <button type="button" id="reveal-btn" class="primary">顯示意思</button>
+        </div>
+        <div id="card-back" hidden>
+          <p id="card-meaning" class="meaning"></p>
+          <p id="card-example" class="example" lang="en"></p>
+          <div class="btn-row" id="card-audio"></div>
+          <div class="grade-row" id="grades" hidden>
+            <button type="button" data-grade="again" class="grade again">唔記得</button>
+            <button type="button" data-grade="hard" class="grade hard">難</button>
+            <button type="button" data-grade="good" class="grade good">記得</button>
+            <button type="button" data-grade="easy" class="grade easy">好容易</button>
+          </div>
+          <p class="fine grade-hint">評完會按間隔重複安排下次重溫。</p>
+          <div id="card-syllables" class="syllable-panel"></div>
+        </div>
+      </article>
+    </div>
+  </section>
+</main>
+
+<nav class="tabbar" aria-label="主要">
+  <button type="button" data-tab="home" class="active" aria-current="page">查字</button>
+  <button type="button" data-tab="cards">生字卡<span id="badge-cards" class="badge" hidden></span></button>
+  <button type="button" data-tab="review">溫書<span id="badge-due" class="badge" hidden></span></button>
+</nav>
+
+<dialog id="backup-dialog">
+  <form method="dialog" class="backup-sheet">
+    <h2>備份</h2>
+    <p class="fine">匯出／匯入生字卡同溫書進度（JSON）。唔會影響「日日識字」。</p>
+    <div class="btn-row">
+      <button type="button" id="export-btn" class="primary">匯出 JSON</button>
+      <label class="secondary file-btn">匯入 JSON<input type="file" id="import-file" accept="application/json,.json" hidden></label>
+    </div>
+    <button type="submit" class="ghost">關閉</button>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+</body>
+</html>
