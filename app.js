@@ -111,6 +111,9 @@ let state = loadState();
 let builtins = [];
 let builtinsByKey = new Map();
 let pronMap = null;
+let offlineDict = null; // v1.1.0: 本地詞庫 word -> 繁體中文解釋
+let offlineLoading = null;
+let lookupToken = 0;
 let pronLoading = null;
 let pronRev = null;
 let tab = 'home';
@@ -147,7 +150,295 @@ function stopSpeech() {
   speechToken++;
   if (speechTimer) { clearTimeout(speechTimer); speechTimer = null; }
   cancelSpeech();
+  stopClip();
   document.querySelectorAll('.speaking-syllable').forEach((n) => n.classList.remove('speaking-syllable'));
+}
+
+
+  /* ---- 錄音慢速播放 (v1.1.0) ----
+   「正常速度／慢速／更慢」播放本地 audio/*.mp3（真人優先，精選字若無真人則保留 Piper 合成），
+   用 HTMLAudioElement.playbackRate（1 / 0.6 / 0.4）並 preservesPitch。
+   audio/index.json 每項可為字串或 {file, kind: human|synthetic, accent, source}。
+   未打包嘅字有網時試 Wikimedia Commons；冇錄音就 TTS；慢速／更慢冇錄音時逐音節讀。 */
+  const CLIP_RATE = { normal: 1, slow: 0.6, slower: 0.4 };
+  const SPEED_LABEL = { normal: '正常速度', slow: '慢速', slower: '更慢' };
+  const CLIP_CACHE = 'dict-cards-pron-audio';
+  const CLIP_LOAD_TIMEOUT = 6000;
+  let clipIndex = null;
+  let clipIndexLoading = null;
+  let clipAudio = null;
+  let clipFinish = null;
+  let audioUnlocked = false;
+  const commonsMemo = new Map(); // key -> Promise<string|null> (object URL or null)
+  window.__dictCardsAudioLog = window.__dictCardsAudioLog || [];
+
+function logAudio(entry) {
+  try {
+  window.__dictCardsAudioLog.push({ t: Math.round(performance.now()), ...entry });
+  if (window.__dictCardsAudioLog.length > 200) window.__dictCardsAudioLog.shift();
+  } catch (e) {}
+}
+
+function stopClip() {
+  if (clipAudio) {
+  try { clipAudio.pause(); } catch (e) {}
+}
+  if (clipFinish) { const f = clipFinish; clipFinish = null; f(false); }
+}
+
+  // iOS 只容許喺用戶點擊入面開始播放。第一次點擊時靜音播一下，之後非同步載入完都可以播。
+  const SILENT_WAV = 'data:audio/wav;base64,UklGRmQGAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YUAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+function unlockAudio() {
+  if (audioUnlocked) return;
+  audioUnlocked = true;
+  try {
+  if (!clipAudio) clipAudio = new Audio();
+  clipAudio.src = SILENT_WAV;
+  const pr = clipAudio.play();
+  if (pr && pr.then) pr.then(() => { try { clipAudio.pause(); } catch (e) {} }).catch(() => { audioUnlocked = false; });
+  } catch (e) { audioUnlocked = false; }
+}
+  document.addEventListener('pointerdown', unlockAudio, true);
+  document.addEventListener('touchend', unlockAudio, true);
+  document.addEventListener('click', unlockAudio, true);
+
+function loadClipIndex() {
+  if (clipIndex) return Promise.resolve(clipIndex);
+  if (!clipIndexLoading) {
+  clipIndexLoading = fetch('./audio/index.json')
+    .then((r) => (r.ok ? r.json() : {}))
+    .then((j) => { clipIndex = j && typeof j === 'object' ? j : {}; return clipIndex; })
+    .catch(() => { clipIndexLoading = null; return {}; });
+}
+  return clipIndexLoading;
+}
+
+function withTimeout(promise, ms) {
+  return new Promise((resolve) => {
+  const t = setTimeout(() => resolve(null), ms);
+  promise.then((v) => { clearTimeout(t); resolve(v); }, () => { clearTimeout(t); resolve(null); });
+  });
+}
+
+function audioCanPlay(type) {
+  try { return !!document.createElement('audio').canPlayType(type); } catch (e) { return false; }
+}
+
+function encodeWav(buffer) {
+  const ch = buffer.numberOfChannels > 1 ? 2 : 1;
+  const len = buffer.length;
+  const out = new DataView(new ArrayBuffer(44 + len * ch * 2));
+  const str = (o, t) => { for (let i = 0; i < t.length; i++) out.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, 'RIFF'); out.setUint32(4, 36 + len * ch * 2, true); str(8, 'WAVE');
+  str(12, 'fmt '); out.setUint32(16, 16, true); out.setUint16(20, 1, true); out.setUint16(22, ch, true);
+  out.setUint32(24, buffer.sampleRate, true); out.setUint32(28, buffer.sampleRate * ch * 2, true);
+  out.setUint16(32, ch * 2, true); out.setUint16(34, 16, true);
+  str(36, 'data'); out.setUint32(40, len * ch * 2, true);
+  const data = [];
+  for (let c = 0; c < ch; c++) data.push(buffer.getChannelData(c));
+  let o = 44;
+  for (let i = 0; i < len; i++) for (let c = 0; c < ch; c++) {
+  const v = Math.max(-1, Math.min(1, data[c][i]));
+  out.setInt16(o, v < 0 ? v * 0x8000 : v * 0x7fff, true); o += 2;
+}
+  return new Blob([out.buffer], { type: 'audio/wav' });
+}
+
+  // 舊版 iOS 唔識播 Ogg Vorbis：解碼後轉做 WAV。
+  async function playableBlob(blob) {
+  const type = blob.type || '';
+  if (!/ogg/i.test(type) || audioCanPlay('audio/ogg; codecs="vorbis"')) return blob;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  const ctx = new Ctx();
+  try {
+  const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+  return encodeWav(buf);
+  } catch (e) {
+  return null;
+  } finally {
+  try { ctx.close(); } catch (e) {}
+}
+}
+
+  // MD5（只用嚟計 Wikimedia 檔案路徑，唔係安全用途）
+  function md5(str) {
+    const bytes = Array.from(new TextEncoder().encode(str));
+    const K = [];
+    for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296);
+    const S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+    const bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    for (let i = 0; i < 4; i++) bytes.push((bitLen >>> (8 * i)) & 0xff);
+    for (let i = 0; i < 4; i++) bytes.push(0);
+    let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+    const rotl = (x, c) => ((x << c) | (x >>> (32 - c))) >>> 0;
+    for (let off = 0; off < bytes.length; off += 64) {
+      const M = [];
+      for (let i = 0; i < 16; i++) M[i] = (bytes[off + i * 4] | (bytes[off + i * 4 + 1] << 8) | (bytes[off + i * 4 + 2] << 16) | (bytes[off + i * 4 + 3] << 24)) >>> 0;
+      let A = a0, B = b0, C = c0, D = d0;
+      for (let i = 0; i < 64; i++) {
+        let F, g;
+        if (i < 16) { F = (B & C) | (~B & D); g = i; }
+        else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+        else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+        else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+        F = (F + A + K[i] + M[g]) >>> 0;
+        A = D; D = C; C = B;
+        B = (B + rotl(F, S[i])) >>> 0;
+      }
+      a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+    }
+    return [a0, b0, c0, d0].map((n) => [0, 8, 16, 24].map((sh) => ((n >>> sh) & 0xff).toString(16).padStart(2, '0')).join('')).join('');
+  }
+
+  // 直接用 upload.wikimedia.org（有 CORS *），唔經 commons 的 API／轉址（轉址冇 CORS，API 容易 429）。
+  async function commonsLookup(word) {
+    const raw = keyOf(word).replace(/\s+/g, '_');
+    if (!/^[a-z][a-z_'-]*$/.test(raw)) return null;
+    const cap = raw[0].toUpperCase() + raw.slice(1);
+    const names = [];
+    for (const w of [raw, cap]) for (const pre of ['En-us-', 'En-ca-', 'En-uk-', 'En-au-']) names.push(pre + w + '.ogg');
+    for (const name of names) {
+      const h = md5(name);
+      const url = 'https://upload.wikimedia.org/wikipedia/commons/' + h[0] + '/' + h.slice(0, 2) + '/' + encodeURIComponent(name);
+      try {
+        const r = await fetch(url, { method: 'HEAD' });
+        if (r.ok && /ogg|audio/i.test(r.headers.get('content-type') || '')) return url;
+      } catch (e) { return null; }
+    }
+    return null;
+  }
+
+  async function commonsClip(word) {
+  const key = keyOf(word);
+  if (commonsMemo.has(key)) return commonsMemo.get(key);
+  const job = (async () => {
+  let cache = null;
+  const cacheKey = './__pron/' + encodeURIComponent(key);
+  try {
+    if (window.caches) {
+      cache = await caches.open(CLIP_CACHE);
+      const hit = await cache.match(cacheKey);
+      if (hit) {
+        const b = await playableBlob(await hit.blob());
+        if (b) return URL.createObjectURL(b);
+      }
+    }
+  } catch (e) {}
+  if (navigator.onLine === false) return null;
+  const fileUrl = await commonsLookup(word);
+  if (!fileUrl) return null;
+  const r = await fetch(fileUrl);
+  if (!r.ok) return null;
+  const blob = await r.blob();
+  if (!blob.size || /html/i.test(blob.type)) return null;
+  try { if (cache) await cache.put(cacheKey, new Response(blob, { headers: { 'Content-Type': blob.type || 'application/ogg' } })); } catch (e) {}
+  const b = await playableBlob(blob);
+  return b ? URL.createObjectURL(b) : null;
+  })().catch(() => null);
+  commonsMemo.set(key, job);
+  const res = await job;
+  if (!res) commonsMemo.delete(key); // 容許下次再試（例如啱啱冇網）
+  return res;
+}
+
+  async function resolveClip(word) {
+  const key = keyOf(word);
+  const idx = await withTimeout(loadClipIndex(), 3000);
+  if (idx && idx[key]) {
+    const ent = idx[key];
+    const file = typeof ent === 'string' ? ent : (ent && ent.file);
+    const kind = typeof ent === 'string' ? 'bundled' : ((ent && ent.kind) || 'bundled');
+    if (file) return { src: './audio/' + file + '.mp3', kind };
+  }
+  const remote = await withTimeout(commonsClip(word), CLIP_LOAD_TIMEOUT);
+  if (remote) return { src: remote, kind: 'commons' };
+  return null;
+}
+
+function playClip(src, speed, token, word, kind) {
+  return new Promise((resolve) => {
+  if (token !== speechToken) { resolve(false); return; }
+  if (!clipAudio) clipAudio = new Audio();
+  const a = clipAudio;
+  const rate = CLIP_RATE[speed] ?? 1;
+  let done = false;
+  const finish = (ok) => {
+    if (done) return;
+    done = true;
+    if (clipFinish === finish) clipFinish = null;
+    a.onended = null; a.onerror = null;
+    resolve(ok);
+  };
+  clipFinish = finish;
+  try {
+    a.src = src;
+    a.preservesPitch = true;
+    a.webkitPreservesPitch = true;
+    a.mozPreservesPitch = true;
+    a.defaultPlaybackRate = rate;
+    a.playbackRate = rate;
+    a.onended = () => {
+      logAudio({ event: 'ended', word, speed, kind, playbackRate: a.playbackRate, mediaDuration: a.duration, playedMs: Math.round(performance.now() - started) });
+      finish(token === speechToken);
+    };
+    a.onerror = () => {
+      logAudio({ event: 'error', word, speed, kind });
+      finish(false);
+    };
+    let started = performance.now();
+    const pr = a.play();
+    started = performance.now();
+    logAudio({ event: 'play', word, speed, kind, playbackRate: a.playbackRate, preservesPitch: a.preservesPitch });
+    if (pr && pr.catch) pr.catch(() => { logAudio({ event: 'play-rejected', word, speed, kind }); finish(false); });
+    setTimeout(() => { if (!done && token === speechToken) { try { a.pause(); } catch (e) {} finish(true); } }, 30000);
+  } catch (e) {
+    finish(false);
+}
+  });
+}
+
+function syllablePieces(word) {
+  const local = localEntry(word);
+  const curated = curatedPhonics(local);
+  if (curated) return curated.syllables.map((s) => s.cue || s.text);
+  try {
+  const an = pronMap ? analyzeWord(word) : null;
+  if (an && Array.isArray(an.syllables) && an.syllables.length > 1) return an.syllables.map((s) => syllableSay(s));
+  } catch (e) {}
+  const parts = String(word).split(/[\s-]+/).filter(Boolean);
+  return parts.length > 1 ? parts : null;
+}
+
+  // 冇錄音時嘅慢速後備：逐個音節讀，中間停頓。每個音節本身可能仍然係正常速度。
+  async function speakSyllablesSlowly(word, speed) {
+  const pieces = syllablePieces(word);
+  if (!pieces || pieces.length < 2) return speakTTS(word, speed);
+  const gap = speed === 'slower' ? 650 : 350;
+  logAudio({ event: 'fallback-syllables', word, speed, pieces, gap });
+  const steps = [];
+  pieces.forEach((t) => steps.push({ text: t, speed, pause: gap }));
+  steps.push({ text: word, speed, pause: 0 });
+  return speakSequence(steps);
+}
+
+  async function playWord(word, speed = 'normal') {
+  stopSpeech();
+  unlockAudio();
+  const token = speechToken;
+  const clip = await resolveClip(word);
+  if (token !== speechToken) return;
+  if (clip) {
+  const ok = await playClip(clip.src, speed, token, word, clip.kind);
+  if (ok || token !== speechToken) return;
+}
+  if (speed === 'normal') {
+  logAudio({ event: 'fallback-tts', word, speed });
+  return speakTTS(word, 'normal');
+}
+  return speakSyllablesSlowly(word, speed);
 }
 
 function voices() {
@@ -310,6 +601,61 @@ async function translate(text, signal) {
   return j?.responseData?.translatedText || '';
 }
 
+// v1.1.0: 本地詞庫（ECDICT 子集，已轉繁體），對齊 pron.txt
+function loadOffline() {
+  if (offlineDict) return Promise.resolve(offlineDict);
+  if (!offlineLoading) {
+    offlineLoading = fetch('./data/offline-dict.txt')
+      .then((r) => { if (!r.ok) throw Error('offline-dict'); return r.text(); })
+      .then((t) => {
+        const map = new Map();
+        for (const line of t.split('\n')) {
+          const i = line.indexOf('\t');
+          if (i <= 0) continue;
+          map.set(line.slice(0, i), line.slice(i + 1).replace(/\\n/g, '\n'));
+        }
+        offlineDict = map;
+        return map;
+      })
+      .catch((e) => { offlineLoading = null; throw e; });
+  }
+  return offlineLoading;
+}
+
+function offlineCountText() {
+  return offlineDict ? offlineDict.size.toLocaleString('en-US') : '17,489';
+}
+
+function offlineEntry(word) {
+  if (!offlineDict) return null;
+  const k = keyOf(word);
+  const meaning = offlineDict.get(k);
+  if (!meaning) return null;
+  return {
+    id: 'd_' + k.replace(/[^a-z0-9]+/g, '_').slice(0, 40),
+    word: k,
+    ipa: '',
+    pos: '',
+    meaning,
+    example: '',
+    translation: '',
+    category: '本地詞庫',
+    phonics: null,
+    source: 'offline-dict',
+    audio: ''
+  };
+}
+
+function showOffline(word) {
+  const entry = offlineEntry(word);
+  if (!entry) return false;
+  $('suggestions').hidden = true;
+  pushRecent(entry.word);
+  renderEntry(entry);
+  setStatus('本地詞庫找到（可離線用）。');
+  return true;
+}
+
 function localEntry(word) {
   const hit = builtinsByKey.get(keyOf(word));
   if (!hit) return null;
@@ -413,8 +759,9 @@ function updateBadges() {
 }
 
 function playBtn(text, label, speed = 'normal') {
-  const b = button(label, () => speakTTS(text, speed), 'secondary icon-btn');
-  b.setAttribute('aria-label', (speed === 'normal' ? '正常速度：' : '慢速：') + text);
+  const b = button(label, () => playWord(text, speed), 'secondary icon-btn');
+  b.dataset.speed = speed;
+  b.setAttribute('aria-label', (SPEED_LABEL[speed] || '正常速度') + '：' + text);
   return b;
 }
 
@@ -530,7 +877,8 @@ function renderEntry(entry) {
   if (hint) hint.hidden = true;
   host.replaceChildren();
   const card = el('article');
-  card.append(el('span', entry.source === 'local' ? '本地 500 字' : '網上字典', 'source-tag'));
+  const sourceLabel = entry.source === 'local' ? '本地精選 500 字' : entry.source === 'offline-dict' ? '本地詞庫' : '網上字典';
+  card.append(el('span', sourceLabel, 'source-tag' + (entry.source === 'offline-dict' ? ' dict' : '')));
   const h = el('h2', entry.word, 'word-title');
   h.lang = 'en';
   card.append(h);
@@ -574,8 +922,10 @@ function renderEntry(entry) {
 
   if (entry.source === 'online') {
     card.append(el('p', '英文解釋來自 Free Dictionary API（dictionaryapi.dev）。中文若來自 MyMemory 機器翻譯（en→zh-TW），可能唔準，請自行核對。', 'caution'));
+  } else if (entry.source === 'offline-dict') {
+    card.append(el('p', '解釋來自本地詞庫（ECDICT，原為簡體，已轉繁體），可離線用。冇例句；部分解釋偏書面或專門範疇，請自行核對。', 'caution'));
   } else {
-    card.append(el('p', '呢個係本地生活字庫條目，可離線用。', 'caution'));
+    card.append(el('p', '呢個係本地精選生活字庫條目，可離線用。', 'caution'));
   }
   host.append(card);
 }
@@ -612,19 +962,46 @@ function pushRecent(word) {
   save();
 }
 
+function shortMeaning(m) {
+  const first = String(m || '').split('\n')[0].trim();
+  return first.length > 28 ? first.slice(0, 28) + '…' : first;
+}
+
 function renderSuggestions(q) {
   const box = $('suggestions');
   const query = keyOf(q);
   if (!query || query.length < 1) { box.hidden = true; box.replaceChildren(); return; }
-  const hits = builtins.filter((w) => keyOf(w.word).startsWith(query) || keyOf(w.word).includes(query)).slice(0, 8);
+  const LIMIT = 8;
+  const hits = builtins
+    .filter((w) => keyOf(w.word).startsWith(query) || keyOf(w.word).includes(query))
+    .slice(0, LIMIT)
+    .map((w) => ({ word: w.word, meaning: w.meaning || '', kind: 'curated' }));
+  const seen = new Set(hits.map((h) => keyOf(h.word)));
+  if (offlineDict && hits.length < LIMIT && !hasCJK(query)) {
+    // 本地詞庫已按字母排好：先列以輸入開頭嘅字
+    for (const [w, m] of offlineDict) {
+      if (hits.length >= LIMIT) break;
+      if (w < query) continue;
+      if (!w.startsWith(query)) { if (w > query) break; continue; }
+      if (seen.has(w) || builtinsByKey.has(w)) continue;
+      seen.add(w);
+      hits.push({ word: w, meaning: shortMeaning(m), kind: 'dict' });
+    }
+  }
   if (!hits.length) { box.hidden = true; box.replaceChildren(); return; }
   box.hidden = false;
-  box.replaceChildren(...hits.map((w) => {
+  box.replaceChildren(...hits.map((h) => {
     const b = button('', () => {
-      $('query').value = w.word;
-      showLocal(w.word);
+      $('query').value = h.word;
+      lookupToken++;
+      if (h.kind === 'curated') showLocal(h.word);
+      else showOffline(h.word);
     }, 'suggestion');
-    b.append(el('strong', w.word), el('span', w.meaning || ''));
+    b.dataset.kind = h.kind;
+    const strong = el('strong', h.word);
+    strong.lang = 'en';
+    b.append(strong, el('span', h.meaning || ''));
+    if (h.kind === 'dict') b.append(el('small', '詞庫', 'sugg-tag'));
     return b;
   }));
 }
@@ -639,6 +1016,16 @@ function showLocal(word) {
   return true;
 }
 
+function notFoundLocally(raw, reason) {
+  $('result').hidden = true;
+  const hint = document.querySelector('.hint-card');
+  if (hint) hint.hidden = false;
+  const dictNote = offlineDict
+    ? '本地詞庫（精選 500 字 + ' + offlineCountText() + ' 個詞庫字）'
+    : '本地精選 500 字（本地詞庫載入唔到）';
+  setStatus('「' + raw + '」唔喺' + dictNote + '入面。' + reason, true);
+}
+
 async function lookup(e) {
   e && e.preventDefault && e.preventDefault();
   const raw = $('query').value.trim();
@@ -646,23 +1033,33 @@ async function lookup(e) {
     setStatus('請輸入英文生字（最多 100 字元）。', true);
     return;
   }
+  const my = ++lookupToken;
   $('suggestions').hidden = true;
-  // Prefer local
+  // 1. 本地精選 500 字
   if (showLocal(raw)) {
-    setStatus('本地字庫找到。');
+    setStatus('本地精選 500 字找到。');
     // still ensure pron loaded for engine fallbacks
     loadPron().catch(() => {});
     return;
   }
 
-  setStatus('網上查緊…');
+  // 2. 本地詞庫（離線可用）
   $('search-btn').disabled = true;
+  await Promise.all([loadPron().catch(() => {}), loadOffline().catch(() => {})]);
+  if (my !== lookupToken) { $('search-btn').disabled = false; return; }
+  if (showOffline(raw)) {
+    $('search-btn').disabled = false;
+    return;
+  }
+
+  // 3. 網上
+  setStatus('本地冇呢個字，網上查緊…');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    await loadPron().catch(() => {});
     const url = 'https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(raw);
     const r = await fetch(url, { signal: controller.signal });
+    if (my !== lookupToken) return;
     if (r.status === 404) {
       // Still show a phonics-only stub if CMU has it
       const an = pronMap ? analyzeWord(raw) : null;
@@ -672,7 +1069,7 @@ async function lookup(e) {
           word: raw,
           ipa: an.ipa ? '/' + an.ipa + '/' : '',
           pos: '',
-          meaning: '（字典未有解釋；下面仍可聽同拆音節）',
+          meaning: '（本地詞庫同網上字典都未有解釋；下面仍可聽同拆音節）',
           example: '',
           translation: '',
           category: '只有讀音',
@@ -681,13 +1078,10 @@ async function lookup(e) {
           audio: ''
         };
         renderEntry(stub);
-        setStatus('Free Dictionary 冇呢個字；顯示讀音拆法。', true);
+        setStatus('本地詞庫冇呢個字；Free Dictionary 都冇；顯示讀音拆法。', true);
         return;
       }
-      setStatus('搵唔到呢個字。', true);
-      $('result').hidden = true;
-      const hint = document.querySelector('.hint-card');
-      if (hint) hint.hidden = false;
+      notFoundLocally(raw, '網上字典都搵唔到。');
       return;
     }
     if (!r.ok) throw Error('dict');
@@ -706,6 +1100,7 @@ async function lookup(e) {
       if (firstDef) jobs.push(translate(firstDef, controller.signal).then((t) => { zhDef = usableTranslation(firstDef, t); }).catch(() => {}));
       await Promise.all(jobs);
     } catch (e) { /* ignore MT failures */ }
+    if (my !== lookupToken) return;
     const entry = onlineToEntry(parsed, zhHead, zhDef || '');
     if (!entry.meaning && entry.meaningEn) entry.meaning = entry.meaningEn;
     if (zhHead) entry.meaning = zhHead;
@@ -713,8 +1108,9 @@ async function lookup(e) {
     renderEntry(entry);
     setStatus(zhHead ? '已查到（中文為機器翻譯，可能唔準）。' : '已查到英文解釋。');
   } catch (err) {
-    if (err.name === 'AbortError') setStatus('查詢逾時或已取消，請再試。', true);
-    else setStatus('而家連唔到字典（可能冇網）。本地 500 字仍可用。', true);
+    if (my !== lookupToken) return;
+    const why = err.name === 'AbortError' ? '網上查詢逾時。' : '而家連唔到網上字典（可能冇網）。';
+    notFoundLocally(raw, why);
   } finally {
     clearTimeout(timer);
     $('search-btn').disabled = false;
@@ -735,7 +1131,7 @@ function renderCards() {
       $('query').value = w.word;
       navigate('home');
       const local = localEntry(w.word);
-      renderEntry(local || {
+      renderEntry(local || offlineEntry(w.word) || {
         ...w,
         source: w.source || 'local',
         audio: ''
@@ -813,7 +1209,7 @@ function revealCard() {
   const syll = $('card-syllables');
   renderSyllables(syll, w);
   $('grades').hidden = false;
-  speakTTS(w.word, 'normal');
+    playWord(w.word, 'normal');
 }
 
 function gradeCard(grade) {
@@ -908,6 +1304,8 @@ async function boot() {
   }
 
   loadPron().catch(() => {});
+  loadOffline().catch(() => {});
+  loadClipIndex();
   updateBadges();
   navigate('home');
 }

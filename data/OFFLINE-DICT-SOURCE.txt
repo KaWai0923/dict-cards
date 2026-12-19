@@ -1,0 +1,8 @@
+offline-dict.txt — 查字卡 v1.1.0 本地詞庫 (local build, not deployed)
+Source: ECDICT by Linwei (skywind3000), https://github.com/skywind3000/ECDICT
+Download: https://raw.githubusercontent.com/skywind3000/ECDICT/master/ecdict.csv (66,009,548 bytes, sha256 d1ecbdf9ee2b920afb6f430ca6b6bb9f559588cf0dff86e04bd255f9390843cc), fetched 2026-12-19 HKT
+License: repository LICENSE is MIT (Copyright (c) 2025 Linwei). README says the data was compiled from mixed sources (EDictAZ.txt, exam word lists, crawled phonetics, cdict open-source dictionary, 屌丝字典, user contributions), so provenance of individual definitions is mixed.
+Fields used: word + translation only (no collins/oxford/phonetic/definition fields).
+Selection: headwords in data/pron.txt (CMU subset) that have a Chinese translation: 17,489 of 17,509.
+Conversion: Simplified -> Traditional with OpenCC 1.4.2 config s2t, then HK-style variants 爲→為 祕→秘 臺→台 喫→吃 牀→床 衆→眾, 產于→產於 (s2hk was not used because its HKVariants maps 戶→户, 稅→税, 溫→温, unlike the existing 500 words).
+Format: word<TAB>meaning, meaning lines separated by literal \n. Build scripts: /workspace/dict-offline-src/

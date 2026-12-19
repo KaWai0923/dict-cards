@@ -106,3 +106,9 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .update-bar[hidden]{display:none!important}
 .update-bar button{flex:none;border:none;border-radius:12px;background:var(--accent);color:#fff;font-weight:600;padding:10px 14px}
 @media (prefers-color-scheme:dark){.update-bar button{color:#042f2e}}
+
+/* v1.1.0 本地詞庫 */
+.meaning{white-space:pre-line}
+.source-tag.dict{background:transparent;border:1px solid var(--accent)}
+.suggestion .sugg-tag{flex:none;align-self:center;font-size:11px;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:1px 6px}
+.suggestion span{flex:1;min-width:0}

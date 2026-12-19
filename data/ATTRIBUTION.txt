@@ -1,0 +1,25 @@
+查字卡 · 發音來源說明（v1.1.0）
+================================
+
+本 app 內嵌嘅讀音來自：
+
+1. Wikimedia Commons 英文讀音檔（檔名如 En-us-word.ogg、En-uk-word.ogg、En-ca-word.ogg、En-au-word.ogg）
+   - 通常授權為 Creative Commons（多數 CC BY-SA 3.0 / 4.0 或 CC0 / Public Domain）
+   - 每個字對應嘅原始檔名記喺 audio/index.json 嘅 source 欄
+
+2. Lingua Libre 英文錄音（Commons 檔名如 LL-Q1860 (eng)-Speaker-word.wav）
+   - 同樣喺 Wikimedia Commons，授權以各檔案頁為準（多數 CC BY-SA）
+
+3. 精選 500 字當中未搵到真人錄音嘅字，保留本地 Piper 合成音（kind: synthetic）
+   - 呢啲唔係真人發音
+
+詳細對照：audio/index.json（kind = human | synthetic；accent；source）
+
+項目頁：
+- https://commons.wikimedia.org/
+- https://lingualibre.org/
+
+使用時請遵守各檔案嘅授權條款（署名／相同方式分享等）。
+
+逐個錄音嘅作者同授權：credits.html（首頁「發音來源同授權」連結）。
+錄音已由原檔轉做 MP3；CC BY-SA / FAL 錄音嘅轉檔版本同樣以原授權提供。
